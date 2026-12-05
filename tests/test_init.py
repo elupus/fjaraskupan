@@ -133,13 +133,13 @@ def test_read_device_info():
     )
 
 
-def test_clear_cache_on_first_connect(mocker):
+def test_clear_cache_on_first_connect(establish_connection):
     import asyncio
     from bleak.backends.device import BLEDevice
     from fjaraskupan import Device
 
     clients = [_FakeClient(), _FakeClient(), _FakeClient()]
-    establish = mocker.patch("fjaraskupan.establish_connection", side_effect=clients)
+    establish_connection.side_effect = clients
     ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
     device = Device("00:00:00:00:00:00", disconnect_delay=0)
 
@@ -151,19 +151,19 @@ def test_clear_cache_on_first_connect(mocker):
 
     asyncio.run(run())
 
-    assert establish.call_count == 3
+    assert establish_connection.call_count == 3
     assert clients[0].cleared and clients[0].disconnected
     assert not clients[1].cleared
     assert not clients[2].cleared
 
 
-def test_no_clear_when_disabled(mocker):
+def test_no_clear_when_disabled(establish_connection):
     import asyncio
     from bleak.backends.device import BLEDevice
     from fjaraskupan import Device
 
     clients = [_FakeClient()]
-    establish = mocker.patch("fjaraskupan.establish_connection", side_effect=clients)
+    establish_connection.side_effect = clients
     ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
     device = Device("00:00:00:00:00:00", disconnect_delay=0, clear_cache_on_first_connect=False)
 
@@ -172,6 +172,20 @@ def test_no_clear_when_disabled(mocker):
             pass
 
     asyncio.run(run())
-    assert establish.call_count == 1
+    assert establish_connection.call_count == 1
     assert not clients[0].cleared
 
+
+def test_connect_not_mocked():
+    import asyncio
+    import pytest
+    from fjaraskupan import Device
+
+    device = Device("00:00:00:00:00:00")
+
+    async def run():
+        async with device.connect():
+            pass
+
+    with pytest.raises(AssertionError, match="not mocked"):
+        asyncio.run(run())
