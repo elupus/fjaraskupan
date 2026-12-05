@@ -92,12 +92,24 @@ class _FakeServices:
 
 
 class _FakeClient:
-    def __init__(self, chars):
-        self._chars = chars
-        self.services = _FakeServices(chars)
+    def __init__(self, chars=None):
+        self._chars = chars or {}
+        self.services = _FakeServices(self._chars)
+        self.cleared = False
+        self.disconnected = False
 
     async def read_gatt_char(self, char):
         return bytearray(self._chars[str(char)])
+
+    async def clear_cache(self):
+        self.cleared = True
+        return True
+
+    async def disconnect(self):
+        self.disconnected = True
+
+    async def __aexit__(self, *args):
+        await self.disconnect()
 
 
 def test_read_device_info():
@@ -119,3 +131,61 @@ def test_read_device_info():
         firmware_revision="5.0.0-011",
         software_revision="5.0.0-011",
     )
+
+
+def test_clear_cache_on_first_connect(establish_connection):
+    import asyncio
+    from bleak.backends.device import BLEDevice
+    from fjaraskupan import Device
+
+    clients = [_FakeClient(), _FakeClient(), _FakeClient()]
+    establish_connection.side_effect = clients
+    ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
+    device = Device("00:00:00:00:00:00", disconnect_delay=0)
+
+    async def run():
+        async with device.connect(ble_device):
+            pass
+        async with device.connect(ble_device):
+            pass
+
+    asyncio.run(run())
+
+    assert establish_connection.call_count == 3
+    assert clients[0].cleared and clients[0].disconnected
+    assert not clients[1].cleared
+    assert not clients[2].cleared
+
+
+def test_no_clear_when_disabled(establish_connection):
+    import asyncio
+    from bleak.backends.device import BLEDevice
+    from fjaraskupan import Device
+
+    clients = [_FakeClient()]
+    establish_connection.side_effect = clients
+    ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
+    device = Device("00:00:00:00:00:00", disconnect_delay=0, clear_cache_on_first_connect=False)
+
+    async def run():
+        async with device.connect(ble_device):
+            pass
+
+    asyncio.run(run())
+    assert establish_connection.call_count == 1
+    assert not clients[0].cleared
+
+
+def test_connect_not_mocked():
+    import asyncio
+    import pytest
+    from fjaraskupan import Device
+
+    device = Device("00:00:00:00:00:00")
+
+    async def run():
+        async with device.connect():
+            pass
+
+    with pytest.raises(AssertionError, match="not mocked"):
+        asyncio.run(run())

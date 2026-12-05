@@ -8,12 +8,12 @@ import logging
 from typing import Any, AsyncIterator
 from uuid import UUID
 
-from bleak import BleakClient, BleakScanner
+from bleak import BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakError
 
-from bleak_retry_connector import establish_connection
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 COMMAND_FORMAT_FAN_SPEED_FORMAT = "-Luft-{:01d}-"
 """Set the fan speed to a level (one digit). Use ``COMMAND_STOP_FAN`` for off.
@@ -139,6 +139,8 @@ restores it. Do not send it unless you can recover the hood.
 """
 
 _LOGGER = logging.getLogger(__name__)
+
+CONNECTION_NAME = "Fjaraskupan"
 
 UUID_SERVICE = UUID("{77a2bd49-1e5a-4961-bba1-21f34fa4bc7b}")
 UUID_RX = UUID("{23123e0a-1ad6-43a6-96ac-06f57995330d}")
@@ -304,13 +306,20 @@ class Device:
     """Communication handler."""
 
 
-    def __init__(self, address: str, keycode=b"1234", disconnect_delay: float = 5.0) -> None:
+    def __init__(
+        self,
+        address: str,
+        keycode=b"1234",
+        disconnect_delay: float = 5.0,
+        clear_cache_on_first_connect: bool = True,
+    ) -> None:
         """Initialize handler."""
         self.address = address
         self._keycode = keycode
         self.state = State()
         self._lock = asyncio.Lock()
-        self._client: BleakClient | None = None
+        self._client: BleakClientWithServiceCache | None = None
+        self._clear_cache_pending = clear_cache_on_first_connect
         self._client_count = 0
         self._client_stack = AsyncExitStack()
         self._disconnect_delay = disconnect_delay
@@ -352,8 +361,20 @@ class Device:
             else:
                 ble_device = await BleakScanner.find_device_by_address(address_or_ble_device)
 
-            self._client = await establish_connection(BleakClient, ble_device, name="Fjaraskupan")
-            self._client_stack.push_async_exit(self._client)
+            client = await establish_connection(
+                BleakClientWithServiceCache, ble_device, name=CONNECTION_NAME
+            )
+            if self._clear_cache_pending:
+                try:
+                    await client.clear_cache()
+                finally:
+                    await client.disconnect()
+                client = await establish_connection(
+                    BleakClientWithServiceCache, ble_device, name=CONNECTION_NAME
+                )
+                self._clear_cache_pending = False
+            self._client = client
+            self._client_stack.push_async_exit(client)
         except asyncio.TimeoutError as exc:
             _LOGGER.debug("Timeout on connect", exc_info=True)
             raise FjaraskupanTimeout("Timeout on connect") from exc
