@@ -8,12 +8,12 @@ import logging
 from typing import Any, AsyncIterator
 from uuid import UUID
 
-from bleak import BleakClient, BleakScanner
+from bleak import BleakScanner
 from bleak.backends.device import BLEDevice
 from bleak.backends.scanner import AdvertisementData
 from bleak.exc import BleakError
 
-from bleak_retry_connector import establish_connection
+from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
 COMMAND_FORMAT_FAN_SPEED_FORMAT = "-Luft-{:01d}-"
 """Set the fan speed to a level (one digit). Use ``COMMAND_STOP_FAN`` for off.
@@ -304,13 +304,26 @@ class Device:
     """Communication handler."""
 
 
-    def __init__(self, address: str, keycode=b"1234", disconnect_delay: float = 5.0) -> None:
-        """Initialize handler."""
+    def __init__(
+        self,
+        address: str,
+        keycode=b"1234",
+        disconnect_delay: float = 5.0,
+        clear_cache_on_first_connect: bool = True,
+    ) -> None:
+        """Initialize handler.
+
+        With clear_cache_on_first_connect, the GATT services cache (in
+        BlueZ, Home Assistant or an ESPHome proxy) is cleared on the first
+        connection made by this object, so stale services from an older
+        firmware or an incomplete discovery are not reused.
+        """
         self.address = address
         self._keycode = keycode
         self.state = State()
         self._lock = asyncio.Lock()
-        self._client: BleakClient | None = None
+        self._client: BleakClientWithServiceCache | None = None
+        self._clear_cache_pending = clear_cache_on_first_connect
         self._client_count = 0
         self._client_stack = AsyncExitStack()
         self._disconnect_delay = disconnect_delay
@@ -352,8 +365,11 @@ class Device:
             else:
                 ble_device = await BleakScanner.find_device_by_address(address_or_ble_device)
 
-            self._client = await establish_connection(BleakClient, ble_device, name="Fjaraskupan")
-            self._client_stack.push_async_exit(self._client)
+            client = await self._establish_connection(ble_device)
+            if self._clear_cache_pending:
+                client = await self._clear_cache_and_reconnect(client, ble_device)
+            self._client = client
+            self._client_stack.push_async_exit(client)
         except asyncio.TimeoutError as exc:
             _LOGGER.debug("Timeout on connect", exc_info=True)
             raise FjaraskupanTimeout("Timeout on connect") from exc
@@ -361,7 +377,37 @@ class Device:
             _LOGGER.debug("Error on connect", exc_info=True)
             raise FjaraskupanConnectionError("Error on connect") from exc
         _LOGGER.debug("Connected")
-    
+
+    async def _establish_connection(self, ble_device: BLEDevice) -> BleakClientWithServiceCache:
+        return await establish_connection(
+            BleakClientWithServiceCache, ble_device, name="Fjaraskupan"
+        )
+
+    async def _clear_cache_and_reconnect(
+        self, client: BleakClientWithServiceCache, ble_device: BLEDevice
+    ) -> BleakClientWithServiceCache:
+        """Clear cached services, then reconnect to rediscover them.
+
+        Clearing needs an active connection (an ESPHome proxy only clears
+        its on-device cache while connected), and the current connection
+        has already loaded its services, so a new connection is needed.
+        """
+        _LOGGER.debug("Clearing services cache")
+        try:
+            await client.clear_cache()
+        finally:
+            await client.disconnect()
+        client = await self._establish_connection(ble_device)
+        self._clear_cache_pending = False
+        return client
+
+    def _check_services(self) -> None:
+        """Schedule a cache clear if the expected characteristic is missing."""
+        assert self._client
+        if self._client.services.get_characteristic(UUID_RX) is None:
+            _LOGGER.debug("Characteristic %s missing, clearing cache on next connect", UUID_RX)
+            self._clear_cache_pending = True
+
     @asynccontextmanager
     async def connect(self, address_or_ble_device: BLEDevice | None = None) -> AsyncIterator[Device]:
         async with self._lock:
@@ -433,6 +479,7 @@ class Device:
             raise FjaraskupanTimeout from exc
         except BleakError as exc:
             _LOGGER.debug("Failed to update", exc_info=True)
+            self._check_services()
             raise FjaraskupanReadError("Failed to update device") from exc
 
         self.characteristic_callback(databytes)
@@ -477,6 +524,7 @@ class Device:
             raise FjaraskupanTimeout from exc
         except BleakError as exc:
             _LOGGER.debug("Failed to write", exc_info=True)
+            self._check_services()
             raise FjaraskupanWriteError("Failed to write") from exc
 
         if cmd == COMMAND_STOP_FAN:

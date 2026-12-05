@@ -119,3 +119,108 @@ def test_read_device_info():
         firmware_revision="5.0.0-011",
         software_revision="5.0.0-011",
     )
+
+
+class _FakeCacheClient:
+    def __init__(self, chars=("23123e0a-1ad6-43a6-96ac-06f57995330d",)):
+        self.services = _FakeServices({char: b"" for char in chars})
+        self.cleared = False
+        self.disconnected = False
+
+    async def clear_cache(self):
+        self.cleared = True
+        return True
+
+    async def disconnect(self):
+        self.disconnected = True
+
+    async def write_gatt_char(self, char, data, response):
+        from bleak.exc import BleakError
+        if self.services.get_characteristic(char) is None:
+            raise BleakError(f"Characteristic {char} was not found!")
+
+    async def __aexit__(self, *args):
+        await self.disconnect()
+
+
+def _patch_connections(monkeypatch, clients):
+    import fjaraskupan
+
+    created = []
+
+    async def fake_establish(client_class, device, name):
+        client = clients.pop(0)
+        created.append(client)
+        return client
+
+    monkeypatch.setattr(fjaraskupan, "establish_connection", fake_establish)
+    return created
+
+
+def test_clear_cache_on_first_connect(monkeypatch):
+    import asyncio
+    from bleak.backends.device import BLEDevice
+    from fjaraskupan import Device
+
+    created = _patch_connections(
+        monkeypatch, [_FakeCacheClient(), _FakeCacheClient(), _FakeCacheClient()]
+    )
+    ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
+    device = Device("00:00:00:00:00:00", disconnect_delay=0)
+
+    async def run():
+        async with device.connect(ble_device):
+            pass
+        async with device.connect(ble_device):
+            pass
+
+    asyncio.run(run())
+
+    # First connect: clear + reconnect. Second connect: plain.
+    assert len(created) == 3
+    assert created[0].cleared and created[0].disconnected
+    assert not created[1].cleared
+    assert not created[2].cleared
+
+
+def test_no_clear_when_disabled(monkeypatch):
+    import asyncio
+    from bleak.backends.device import BLEDevice
+    from fjaraskupan import Device
+
+    created = _patch_connections(monkeypatch, [_FakeCacheClient()])
+    ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
+    device = Device("00:00:00:00:00:00", disconnect_delay=0, clear_cache_on_first_connect=False)
+
+    async def run():
+        async with device.connect(ble_device):
+            pass
+
+    asyncio.run(run())
+    assert len(created) == 1
+    assert not created[0].cleared
+
+
+def test_clear_cache_after_missing_characteristic(monkeypatch):
+    import asyncio
+    import pytest
+    from bleak.backends.device import BLEDevice
+    from fjaraskupan import Device, FjaraskupanWriteError
+
+    created = _patch_connections(
+        monkeypatch, [_FakeCacheClient(chars=()), _FakeCacheClient(), _FakeCacheClient()]
+    )
+    ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
+    device = Device("00:00:00:00:00:00", disconnect_delay=0, clear_cache_on_first_connect=False)
+
+    async def run():
+        async with device.connect(ble_device):
+            with pytest.raises(FjaraskupanWriteError):
+                await device.send_command("Luft-Aus")
+        async with device.connect(ble_device):
+            await device.send_command("Luft-Aus")
+
+    asyncio.run(run())
+    # Stale services cached: next connect clears and rediscovers.
+    assert len(created) == 3
+    assert created[1].cleared
