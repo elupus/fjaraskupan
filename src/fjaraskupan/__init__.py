@@ -140,6 +140,8 @@ restores it. Do not send it unless you can recover the hood.
 
 _LOGGER = logging.getLogger(__name__)
 
+CONNECTION_NAME = "Fjaraskupan"
+
 UUID_SERVICE = UUID("{77a2bd49-1e5a-4961-bba1-21f34fa4bc7b}")
 UUID_RX = UUID("{23123e0a-1ad6-43a6-96ac-06f57995330d}")
 UUID_TX = UUID("{68ecc82c-928d-4af0-aa60-0d578ffb35f7}")
@@ -311,13 +313,7 @@ class Device:
         disconnect_delay: float = 5.0,
         clear_cache_on_first_connect: bool = True,
     ) -> None:
-        """Initialize handler.
-
-        With clear_cache_on_first_connect, the GATT services cache (in
-        BlueZ, Home Assistant or an ESPHome proxy) is cleared on the first
-        connection made by this object, so stale services from an older
-        firmware or an incomplete discovery are not reused.
-        """
+        """Initialize handler."""
         self.address = address
         self._keycode = keycode
         self.state = State()
@@ -365,9 +361,18 @@ class Device:
             else:
                 ble_device = await BleakScanner.find_device_by_address(address_or_ble_device)
 
-            client = await self._establish_connection(ble_device)
+            client = await establish_connection(
+                BleakClientWithServiceCache, ble_device, name=CONNECTION_NAME
+            )
             if self._clear_cache_pending:
-                client = await self._clear_cache_and_reconnect(client, ble_device)
+                try:
+                    await client.clear_cache()
+                finally:
+                    await client.disconnect()
+                client = await establish_connection(
+                    BleakClientWithServiceCache, ble_device, name=CONNECTION_NAME
+                )
+                self._clear_cache_pending = False
             self._client = client
             self._client_stack.push_async_exit(client)
         except asyncio.TimeoutError as exc:
@@ -377,37 +382,7 @@ class Device:
             _LOGGER.debug("Error on connect", exc_info=True)
             raise FjaraskupanConnectionError("Error on connect") from exc
         _LOGGER.debug("Connected")
-
-    async def _establish_connection(self, ble_device: BLEDevice) -> BleakClientWithServiceCache:
-        return await establish_connection(
-            BleakClientWithServiceCache, ble_device, name="Fjaraskupan"
-        )
-
-    async def _clear_cache_and_reconnect(
-        self, client: BleakClientWithServiceCache, ble_device: BLEDevice
-    ) -> BleakClientWithServiceCache:
-        """Clear cached services, then reconnect to rediscover them.
-
-        Clearing needs an active connection (an ESPHome proxy only clears
-        its on-device cache while connected), and the current connection
-        has already loaded its services, so a new connection is needed.
-        """
-        _LOGGER.debug("Clearing services cache")
-        try:
-            await client.clear_cache()
-        finally:
-            await client.disconnect()
-        client = await self._establish_connection(ble_device)
-        self._clear_cache_pending = False
-        return client
-
-    def _check_services(self) -> None:
-        """Schedule a cache clear if the expected characteristic is missing."""
-        assert self._client
-        if self._client.services.get_characteristic(UUID_RX) is None:
-            _LOGGER.debug("Characteristic %s missing, clearing cache on next connect", UUID_RX)
-            self._clear_cache_pending = True
-
+    
     @asynccontextmanager
     async def connect(self, address_or_ble_device: BLEDevice | None = None) -> AsyncIterator[Device]:
         async with self._lock:
@@ -479,7 +454,6 @@ class Device:
             raise FjaraskupanTimeout from exc
         except BleakError as exc:
             _LOGGER.debug("Failed to update", exc_info=True)
-            self._check_services()
             raise FjaraskupanReadError("Failed to update device") from exc
 
         self.characteristic_callback(databytes)
@@ -524,7 +498,6 @@ class Device:
             raise FjaraskupanTimeout from exc
         except BleakError as exc:
             _LOGGER.debug("Failed to write", exc_info=True)
-            self._check_services()
             raise FjaraskupanWriteError("Failed to write") from exc
 
         if cmd == COMMAND_STOP_FAN:
