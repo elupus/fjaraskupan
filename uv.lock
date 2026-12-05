@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.10"
 
 [[package]]
@@ -227,7 +227,6 @@ wheels = [
 
 [[package]]
 name = "fjaraskupan"
-version = "2.3.4"
 source = { editable = "." }
 dependencies = [
     { name = "bleak" },

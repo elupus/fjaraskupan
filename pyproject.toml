@@ -1,6 +1,6 @@
 [project]
 name = "fjaraskupan"
-version = "2.3.4"
+dynamic = ["version"]
 description = "A python library for speaking to fjäråskupan"
 readme = "README.rst"
 authors = [
@@ -29,5 +29,14 @@ tests = [
 ]
 
 [build-system]
-requires = ["setuptools>=80.9.0", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling", "uv-dynamic-versioning"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+source = "uv-dynamic-versioning"
+
+[tool.uv-dynamic-versioning]
+pattern = "default-unprefixed"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fjaraskupan"]
