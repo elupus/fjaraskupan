@@ -92,12 +92,24 @@ class _FakeServices:
 
 
 class _FakeClient:
-    def __init__(self, chars):
-        self._chars = chars
-        self.services = _FakeServices(chars)
+    def __init__(self, chars=None):
+        self._chars = chars or {}
+        self.services = _FakeServices(self._chars)
+        self.cleared = False
+        self.disconnected = False
 
     async def read_gatt_char(self, char):
         return bytearray(self._chars[str(char)])
+
+    async def clear_cache(self):
+        self.cleared = True
+        return True
+
+    async def disconnect(self):
+        self.disconnected = True
+
+    async def __aexit__(self, *args):
+        await self.disconnect()
 
 
 def test_read_device_info():
@@ -121,44 +133,13 @@ def test_read_device_info():
     )
 
 
-class _FakeCacheClient:
-    def __init__(self):
-        self.cleared = False
-        self.disconnected = False
-
-    async def clear_cache(self):
-        self.cleared = True
-        return True
-
-    async def disconnect(self):
-        self.disconnected = True
-
-    async def __aexit__(self, *args):
-        await self.disconnect()
-
-
-def _patch_connections(monkeypatch, clients):
-    import fjaraskupan
-
-    created = []
-
-    async def fake_establish(client_class, device, name):
-        client = clients.pop(0)
-        created.append(client)
-        return client
-
-    monkeypatch.setattr(fjaraskupan, "establish_connection", fake_establish)
-    return created
-
-
-def test_clear_cache_on_first_connect(monkeypatch):
+def test_clear_cache_on_first_connect(mocker):
     import asyncio
     from bleak.backends.device import BLEDevice
     from fjaraskupan import Device
 
-    created = _patch_connections(
-        monkeypatch, [_FakeCacheClient(), _FakeCacheClient(), _FakeCacheClient()]
-    )
+    clients = [_FakeClient(), _FakeClient(), _FakeClient()]
+    establish = mocker.patch("fjaraskupan.establish_connection", side_effect=clients)
     ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
     device = Device("00:00:00:00:00:00", disconnect_delay=0)
 
@@ -170,18 +151,19 @@ def test_clear_cache_on_first_connect(monkeypatch):
 
     asyncio.run(run())
 
-    assert len(created) == 3
-    assert created[0].cleared and created[0].disconnected
-    assert not created[1].cleared
-    assert not created[2].cleared
+    assert establish.call_count == 3
+    assert clients[0].cleared and clients[0].disconnected
+    assert not clients[1].cleared
+    assert not clients[2].cleared
 
 
-def test_no_clear_when_disabled(monkeypatch):
+def test_no_clear_when_disabled(mocker):
     import asyncio
     from bleak.backends.device import BLEDevice
     from fjaraskupan import Device
 
-    created = _patch_connections(monkeypatch, [_FakeCacheClient()])
+    clients = [_FakeClient()]
+    establish = mocker.patch("fjaraskupan.establish_connection", side_effect=clients)
     ble_device = BLEDevice("00:00:00:00:00:00", "COOKERHOOD_FJAR", None)
     device = Device("00:00:00:00:00:00", disconnect_delay=0, clear_cache_on_first_connect=False)
 
@@ -190,6 +172,6 @@ def test_no_clear_when_disabled(monkeypatch):
             pass
 
     asyncio.run(run())
-    assert len(created) == 1
-    assert not created[0].cleared
+    assert establish.call_count == 1
+    assert not clients[0].cleared
 
